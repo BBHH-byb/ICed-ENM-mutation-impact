@@ -995,7 +995,7 @@ subroutine read_PDB (refined_PDB,n_refined,arr_coordi,arr_atom_type,arr_resid_ty
                 else
                     atom_type_C(2)=3
                 endif
-            case (" O  ")
+            case (" O  ", " OXT", " OT1", " OT2")
                 ! skip O as a bead, but its mass is included in C later by make_mass_array subroutine
             case default
                 read(refined_PDB(i)(31:38), '(F8.3)') temp_coordi(1)
@@ -1066,7 +1066,7 @@ subroutine read_PDB (refined_PDB,n_refined,arr_coordi,arr_atom_type,arr_resid_ty
                 else
                     atom_type_C(2)=3
                 endif
-            case (" O  ")
+            case (" O  ", " OXT", " OT1", " OT2")
                 ! skip O as a bead, but its mass is included in C later by make_mass_array subroutine
             case default
                 read(refined_PDB(i)(31:38), '(F8.3)') temp_coordi(1)
