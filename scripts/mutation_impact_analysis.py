@@ -19,6 +19,77 @@ from pathlib import Path
 from typing import Any
 
 
+def main() -> None:
+    args = parse_args()
+    pdb_id = args.input_pdb.stem
+    output_dir = args.output_dir or Path(f"{pdb_id}_{args.chain}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"Input PDB: {args.input_pdb}")
+    print(f"Protein ID: {pdb_id}")
+    print(f"Chain(s): {args.chain}")
+    print(f"Output directory: {output_dir}")
+    if args.entropy_mode is not None:
+        print(f"Entropy modes: {args.entropy_mode}")
+    else:
+        print(f"Entropy mode percentage: {args.entropy_percent:g}%")
+    print(f"Parallel jobs: {args.jobs}")
+    print(f"ICed-ENM cores per NMA job: {args.nma_core}")
+    print(f"Max mutation attempts: {args.max_attempts}")
+    print(f"Base seed: {args.seed}")
+    print(f"ICed-ENM executable: {args.iced_enm_bin}")
+    if args.modeller_path is not None:
+        print(f"Modeller path: {args.modeller_path}")
+    else:
+        print("Modeller path: active Python environment")
+    print("Mutation generator: built-in Modeller routine")
+    print(f"Amino acid scan set: {' '.join(AMINO_TYPES)}")
+
+    wt_model = output_dir / f"{pdb_id}.pdb"
+    shutil.copy2(args.input_pdb, wt_model)
+
+    # Read the modeled CA residues before choosing how many modes to score.
+    ref_ca = run_wt_iced_enm(args, output_dir)
+    residues = read_ca_residues(ref_ca)
+    nmode = determine_entropy_nmodes(args, len(residues))
+    print(f"Normal modes for NMA: {nmode}")
+    run_wt_iced_enm(args, output_dir, nmodes=nmode)
+    cleanup_nma_outputs(output_dir, "wt")
+    tasks = make_mutation_tasks(
+        pdb_id=pdb_id,
+        analysis_chains=args.chain,
+        residues=residues,
+        output_dir=output_dir,
+        modeller_path=args.modeller_path.resolve() if args.modeller_path is not None else None,
+        seed=args.seed,
+        max_attempts=args.max_attempts,
+    )
+    print(f"Mutation residues: {len(residues)}")
+    print(f"Mutation tasks: {len(tasks)}")
+    log_output_dir = logs_dir(output_dir)
+    generate_all_mutants(tasks, jobs=args.jobs, failed_list=log_output_dir / "failed_mutations.txt")
+    # Mutant NMA can reuse the saved eigenvalues for the same chains and mode count.
+    run_all_mutant_nma(
+        tasks,
+        iced_enm_bin=args.iced_enm_bin.resolve(),
+        nmodes=nmode,
+        nma_core=args.nma_core,
+        jobs=args.jobs,
+        failed_list=log_output_dir / "failed_mutant_nma.txt",
+    )
+    write_mutation_impact_table(
+        tasks,
+        residues=residues,
+        output_dir=output_dir,
+        input_pdb=args.input_pdb,
+        wt_eval_file=collect_eval_output(output_dir, "wt"),
+        nmodes=nmode,
+        mutation_output_file=output_dir / "mutation_impact_scores.tsv",
+        residue_output_file=output_dir / "residue_impact_scores.tsv",
+        residue_bfactor_pdb=output_dir / "residue_impact_bfactor.pdb",
+    )
+
+
 AMINO_TYPES = (
     "ALA",
     "ARG",
@@ -195,68 +266,23 @@ def run_command(command: list[str], cwd: Path, log_file: Path | None = None) -> 
         raise RuntimeError(message)
 
 
-def eval_dir(output_dir: Path) -> Path:
-    path = output_dir / "evals"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
-
-
 def logs_dir(output_dir: Path) -> Path:
     path = output_dir / "logs"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
-def eval_file_path(output_dir: Path, prefix: str) -> Path:
-    return eval_dir(output_dir) / f"{prefix}_eval.txt"
-
-
-def eval_meta_path(output_dir: Path, prefix: str) -> Path:
-    return eval_dir(output_dir) / f"{prefix}_eval.meta"
-
-
-def legacy_eval_file_path(output_dir: Path, prefix: str) -> Path:
-    return output_dir / f"{prefix}_eval.txt"
-
-
-def collect_eval_output(output_dir: Path, prefix: str) -> Path:
-    destination = eval_file_path(output_dir, prefix)
-    legacy = legacy_eval_file_path(output_dir, prefix)
-    if legacy.exists():
-        if destination.exists():
-            destination.unlink()
-        shutil.move(str(legacy), destination)
-    return destination
-
-
-def find_or_collect_eval_output(output_dir: Path, prefix: str) -> Path:
-    destination = eval_file_path(output_dir, prefix)
-    if destination.exists():
-        return destination
-    return collect_eval_output(output_dir, prefix)
-
-
-def eval_metadata_matches(output_dir: Path, prefix: str, chains: str, nmodes: int) -> bool:
-    meta_file = eval_meta_path(output_dir, prefix)
-    if not meta_file.exists():
-        return False
-    metadata: dict[str, str] = {}
-    for line in meta_file.read_text().splitlines():
-        if "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        metadata[key.strip()] = value.strip()
-    return metadata.get("chains") == chains and metadata.get("nmodes") == str(nmodes)
-
-
-def write_eval_metadata(output_dir: Path, prefix: str, chains: str, nmodes: int) -> None:
-    eval_meta_path(output_dir, prefix).write_text(f"chains={chains}\nnmodes={nmodes}\n")
-
-
-def remove_stale_eval(output_dir: Path, prefix: str) -> None:
-    eval_file_path(output_dir, prefix).unlink(missing_ok=True)
-    legacy_eval_file_path(output_dir, prefix).unlink(missing_ok=True)
-    eval_meta_path(output_dir, prefix).unlink(missing_ok=True)
+def collect_eval_output(output_dir: Path, prefix: str, *, replace_existing: bool = False) -> Path:
+    """Return the saved eval path, moving NMA output from the run directory if needed."""
+    eval_dir = output_dir / "evals"
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    saved_eval = eval_dir / f"{prefix}_eval.txt"
+    run_eval = output_dir / saved_eval.name
+    if (replace_existing or not saved_eval.exists()) and run_eval.exists():
+        if saved_eval.exists():
+            saved_eval.unlink()
+        shutil.move(str(run_eval), saved_eval)
+    return saved_eval
 
 
 def read_ca_residues(ref_ca_pdb: Path) -> list[Residue]:
@@ -294,7 +320,7 @@ def run_wt_iced_enm(args: argparse.Namespace, output_dir: Path, nmodes: int | No
         command.extend(["--mode", str(nmodes)])
     command.extend(["--out-prefix", "wt"])
     run_command(command, cwd=output_dir, log_file=log_file)
-    collect_eval_output(output_dir, "wt")
+    collect_eval_output(output_dir, "wt", replace_existing=True)
     ref_ca = output_dir / "wt_ref_CA.pdb"
     if not ref_ca.exists():
         raise RuntimeError(f"WT ICed-ENM did not generate {ref_ca}")
@@ -602,6 +628,18 @@ def determine_entropy_nmodes(args: argparse.Namespace, n_residues: int) -> int:
     return max(nmodes, 1)
 
 
+def eval_metadata_matches(meta_file: Path, chains: str, nmodes: int) -> bool:
+    if not meta_file.exists():
+        return False
+    metadata: dict[str, str] = {}
+    for line in meta_file.read_text().splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        metadata[key.strip()] = value.strip()
+    return metadata.get("chains") == chains and metadata.get("nmodes") == str(nmodes)
+
+
 def run_mutant_nma(
     task: MutationTask,
     iced_enm_bin: Path,
@@ -615,19 +653,21 @@ def run_mutant_nma(
     if not mutant_pdb.exists():
         return task, False, f"missing mutant PDB: {mutant_pdb}"
 
-    expected_eval = find_or_collect_eval_output(task.work_dir, prefix)
+    expected_eval = collect_eval_output(task.work_dir, prefix)
+    meta_file = expected_eval.with_suffix(".meta")
     if expected_eval.exists():
         try:
             if len(read_eval_file(expected_eval)) >= nmodes and eval_metadata_matches(
-                task.work_dir,
-                prefix,
+                meta_file,
                 task.analysis_chains,
                 nmodes,
             ):
                 return task, True, f"existing NMA output: {expected_eval}"
         except ValueError:
             pass
-    remove_stale_eval(task.work_dir, prefix)
+    expected_eval.unlink(missing_ok=True)
+    (task.work_dir / expected_eval.name).unlink(missing_ok=True)
+    meta_file.unlink(missing_ok=True)
 
     command = [
         str(iced_enm_bin),
@@ -645,10 +685,10 @@ def run_mutant_nma(
     except RuntimeError as exc:
         return task, False, str(exc)
 
-    expected_eval = collect_eval_output(task.work_dir, prefix)
+    expected_eval = collect_eval_output(task.work_dir, prefix, replace_existing=True)
     if not expected_eval.exists():
         return task, False, f"missing NMA output: {expected_eval}"
-    write_eval_metadata(task.work_dir, prefix, task.analysis_chains, nmodes)
+    meta_file.write_text(f"chains={task.analysis_chains}\nnmodes={nmodes}\n")
     cleanup_nma_outputs(task.work_dir, prefix)
     return task, True, str(expected_eval)
 
@@ -831,7 +871,7 @@ def write_mutation_impact_table(
 
     for task in tasks:
         prefix = f"{task.chain}{task.resid}{task.to_resname}"
-        mut_eval_file = find_or_collect_eval_output(output_dir, prefix)
+        mut_eval_file = collect_eval_output(output_dir, prefix)
         if not mut_eval_file.exists():
             failed.append(f"{prefix}: missing {mut_eval_file}")
             continue
@@ -851,6 +891,7 @@ def write_mutation_impact_table(
         for residue in residues
     ]
     valid_mask = residue_valid_mask(residues)
+    # The existing smoothing rule gives residues with no successful scan a raw score of zero.
     smoothing_input = [0.0 if math.isnan(score) else score for score in residue_raw_scores]
     residue_smoothed_scores = gaussian_smooth_scores_self_include(
         residues,
@@ -887,75 +928,6 @@ def write_mutation_impact_table(
 
     failed_file = mutation_output_file.with_suffix(".failed.txt")
     failed_file.write_text("\n".join(failed) + ("\n" if failed else ""))
-
-
-def main() -> None:
-    args = parse_args()
-    pdb_id = args.input_pdb.stem
-    output_dir = args.output_dir or Path(f"{pdb_id}_{args.chain}")
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    print(f"Input PDB: {args.input_pdb}")
-    print(f"Protein ID: {pdb_id}")
-    print(f"Chain(s): {args.chain}")
-    print(f"Output directory: {output_dir}")
-    if args.entropy_mode is not None:
-        print(f"Entropy modes: {args.entropy_mode}")
-    else:
-        print(f"Entropy mode percentage: {args.entropy_percent:g}%")
-    print(f"Parallel jobs: {args.jobs}")
-    print(f"ICed-ENM cores per NMA job: {args.nma_core}")
-    print(f"Max mutation attempts: {args.max_attempts}")
-    print(f"Base seed: {args.seed}")
-    print(f"ICed-ENM executable: {args.iced_enm_bin}")
-    if args.modeller_path is not None:
-        print(f"Modeller path: {args.modeller_path}")
-    else:
-        print("Modeller path: active Python environment")
-    print("Mutation generator: built-in Modeller routine")
-    print(f"Amino acid scan set: {' '.join(AMINO_TYPES)}")
-
-    wt_model = output_dir / f"{pdb_id}.pdb"
-    shutil.copy2(args.input_pdb, wt_model)
-
-    ref_ca = run_wt_iced_enm(args, output_dir)
-    residues = read_ca_residues(ref_ca)
-    nmode = determine_entropy_nmodes(args, len(residues))
-    print(f"Normal modes for NMA: {nmode}")
-    ref_ca = run_wt_iced_enm(args, output_dir, nmodes=nmode)
-    cleanup_nma_outputs(output_dir, "wt")
-    tasks = make_mutation_tasks(
-        pdb_id=pdb_id,
-        analysis_chains=args.chain,
-        residues=residues,
-        output_dir=output_dir,
-        modeller_path=args.modeller_path.resolve() if args.modeller_path is not None else None,
-        seed=args.seed,
-        max_attempts=args.max_attempts,
-    )
-    print(f"Mutation residues: {len(residues)}")
-    print(f"Mutation tasks: {len(tasks)}")
-    log_output_dir = logs_dir(output_dir)
-    generate_all_mutants(tasks, jobs=args.jobs, failed_list=log_output_dir / "failed_mutations.txt")
-    run_all_mutant_nma(
-        tasks,
-        iced_enm_bin=args.iced_enm_bin.resolve(),
-        nmodes=nmode,
-        nma_core=args.nma_core,
-        jobs=args.jobs,
-        failed_list=log_output_dir / "failed_mutant_nma.txt",
-    )
-    write_mutation_impact_table(
-        tasks,
-        residues=residues,
-        output_dir=output_dir,
-        input_pdb=args.input_pdb,
-        wt_eval_file=find_or_collect_eval_output(output_dir, "wt"),
-        nmodes=nmode,
-        mutation_output_file=output_dir / "mutation_impact_scores.tsv",
-        residue_output_file=output_dir / "residue_impact_scores.tsv",
-        residue_bfactor_pdb=output_dir / "residue_impact_bfactor.pdb",
-    )
 
 
 if __name__ == "__main__":
